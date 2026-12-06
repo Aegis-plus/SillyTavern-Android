@@ -1,12 +1,21 @@
 package com.sillytavern.android;
 
+import android.Manifest;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.webkit.HttpAuthHandler;
 import android.webkit.JavascriptInterface;
@@ -15,6 +24,10 @@ import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
+import androidx.core.app.ActivityCompat;
+import androidx.core.app.NotificationCompat;
+import androidx.core.app.NotificationManagerCompat;
+import androidx.core.content.ContextCompat;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
@@ -37,6 +50,7 @@ import androidx.activity.OnBackPressedCallback;
 
 public class MainActivity extends BridgeActivity {
     private static final int FILE_CHOOSER_RESULT_CODE = 1;
+    private static final int NOTIFICATION_PERMISSION_REQUEST_CODE = 2;
     private ValueCallback<Uri[]> filePathCallback;
     private static final String PREFS_NAME = "SillyTavernPrefs";
     private static final String KEY_AUTH_USER = "auth_user";
@@ -49,6 +63,70 @@ public class MainActivity extends BridgeActivity {
     private LinearLayout topBar;
     private SeekBar zoomSlider;
     private int currentZoomProgress = 100; // Default 100%
+    private static final String KEY_REPLY_NOTIFICATIONS = "reply_notifications";
+    private static final String REPLY_CHANNEL_ID = "ReplyChannel";
+    private static final int REPLY_NOTIFICATION_ID = 2;
+
+    private volatile boolean inForeground = false;
+    private final Handler fallbackHandler = new Handler(Looper.getMainLooper());
+    private volatile long lastReplyNotificationAt = -1;
+
+    // Injected after every page load. Wraps fetch and XMLHttpRequest to count the
+    // page's in-flight network requests and tells GenerationBridge when that count
+    // leaves or returns to zero, so the CPU is kept awake for exactly as long as
+    // SillyTavern is waiting on something: a reply, a summary, embeddings, image
+    // or audio generation, or saving the chat. A streamed response counts until
+    // its body has been fully read.
+    // Also forwards the finished reply to NotificationBridge on GENERATION_ENDED.
+    private static final String GENERATION_HOOK_JS =
+            "(function(){" +
+            "if(window.__stActivityHook)return;window.__stActivityHook=true;" +
+            "var n=0,B=function(){return window.GenerationBridge;};" +
+            "var inc=function(){if(++n===1&&B())B().setBusy(true);};" +
+            "var once=function(){var d=false;return function(){if(d)return;d=true;if(--n===0&&B())B().setBusy(false);};};" +
+            "var of=window.fetch;" +
+            "if(of)window.fetch=function(){" +
+            "inc();var done=once();" +
+            "return of.apply(this,arguments).then(function(r){" +
+            "try{var rd=r.clone().body.getReader();(function pump(){rd.read().then(function(x){if(x.done)done();else pump();},done);})();}catch(err){done();}" +
+            "return r;" +
+            "},function(err){done();throw err;});" +
+            "};" +
+            "var os=XMLHttpRequest.prototype.send;" +
+            "XMLHttpRequest.prototype.send=function(){" +
+            "inc();var done=once();this.addEventListener(\"loadend\",done);" +
+            "try{return os.apply(this,arguments);}catch(err){done();throw err;}" +
+            "};" +
+            "})();" +
+            "(function(){" +
+            "if(window.__stReplyHook)return;window.__stReplyHook=true;" +
+            "var of2=window.fetch;" +
+            "if(of2)window.fetch=function(input){" +
+            "var u=\"\";try{u=String(input&&input.url?input.url:input);}catch(err){}" +
+            "var p=of2.apply(this,arguments);" +
+            "if(!/generat/i.test(u))return p;" +
+            "var t0=Date.now();" +
+            "return p.then(function(r){" +
+            "try{var rd=r.clone().body.getReader();(function pump(){rd.read().then(function(x){if(!x.done){pump();return;}if(Date.now()-t0>5000&&window.NotificationBridge)window.NotificationBridge.onGenerationRequestFinished();},function(){});})();}catch(err){}" +
+            "return r;" +
+            "});" +
+            "};" +
+            "var tries=0,t=setInterval(function(){" +
+            "if(++tries>120){clearInterval(t);return;}" +
+            "var ST=window.SillyTavern;if(!ST||!ST.getContext)return;" +
+            "var c=ST.getContext(),e=c.event_types||c.eventTypes;" +
+            "if(!c.eventSource||!e)return;" +
+            "var ev=e.CHARACTER_MESSAGE_RENDERED||e.GENERATION_ENDED;if(!ev)return;" +
+            "clearInterval(t);" +
+            "c.eventSource.on(ev,function(id,type){" +
+            "try{" +
+            "if(type===\"first_message\")return;" +
+            "var chat=ST.getContext().chat||[],m=chat[typeof id===\"number\"&&chat[id]?id:chat.length-1];" +
+            "if(m&&!m.is_user&&!m.is_system&&window.NotificationBridge)window.NotificationBridge.onReplyFinished(String(m.name||\"SillyTavern\"),String(m.mes||\"\"));" +
+            "}catch(err){}" +
+            "});" +
+            "},1000);" +
+            "})();";
 
     private SharedPreferences getSafeSharedPreferences(Context context) {
         try {
@@ -95,6 +173,7 @@ public class MainActivity extends BridgeActivity {
 
         setupUserInterface();
         setupBackNavigation();
+        GenerationWakeLock.setListener(holding -> runOnUiThread(() -> setKeepPageRunning(holding)));
     }
 
     private void setupUserInterface() {
@@ -247,6 +326,8 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onResume() {
         super.onResume();
+        inForeground = true;
+        NotificationManagerCompat.from(this).cancel(REPLY_NOTIFICATION_ID);
 
         // Get the WebView instance from Capacitor's Bridge
         WebView webView = this.getBridge().getWebView();
@@ -255,9 +336,12 @@ public class MainActivity extends BridgeActivity {
         webView.addJavascriptInterface(new AuthBridge(this), "AuthBridge");
         webView.addJavascriptInterface(new BackgroundBridge(this), "BackgroundBridge");
         webView.addJavascriptInterface(new UIBridge(this), "UIBridge");
+        webView.addJavascriptInterface(new GenerationBridge(this), "GenerationBridge");
+        webView.addJavascriptInterface(new NotificationBridge(this), "NotificationBridge");
 
-        // Sync background service state
-        syncBackgroundService();
+        // Sync background service state. The keep-alive is only needed once the app
+        // leaves the foreground, so it's started from onPause, not here.
+        syncBackgroundService(false);
 
         // Enable Zoom Support
         WebSettings webSettings = webView.getSettings();
@@ -303,6 +387,8 @@ public class MainActivity extends BridgeActivity {
                                 "document.head.appendChild(style);";
 
                 view.evaluateJavascript(jsInjection, null);
+
+                view.evaluateJavascript(GENERATION_HOOK_JS, null);
             }
         });
 
@@ -335,11 +421,84 @@ public class MainActivity extends BridgeActivity {
         });
     }
 
-    private void syncBackgroundService() {
-        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-        boolean enabled = prefs.getBoolean(KEY_BACKGROUND_MODE, false);
+    // --- Keeping the page running in the background ---
+    //
+    // About a minute after a WebView is hidden, Chromium freezes the page: timers
+    // stop and a streaming response is no longer read, so a reply that is still
+    // generating stalls until the app is reopened, wake lock or not. While work is
+    // in flight we therefore tell the WebView its window is still visible, and
+    // hand the real state back as soon as the work (plus grace period) is over,
+    // so an idle page is still allowed to freeze and costs no battery.
+    private final android.os.Handler pageHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private boolean keepPageRunning = false;
+    private boolean activityStopped = false;
+    private final Runnable assertPageVisible = new Runnable() {
+        @Override
+        public void run() {
+            if (!keepPageRunning || !activityStopped) return;
+            WebView webView = getBridge() != null ? getBridge().getWebView() : null;
+            if (webView != null) {
+                webView.dispatchWindowVisibilityChanged(android.view.View.VISIBLE);
+            }
+            // Re-assert periodically in case the system reports the real state again.
+            pageHandler.postDelayed(this, 15 * 1000L);
+        }
+    };
+
+    private void setKeepPageRunning(boolean keep) {
+        keepPageRunning = keep;
+        pageHandler.removeCallbacks(assertPageVisible);
+        if (!activityStopped) return;
+        if (keep) {
+            assertPageVisible.run();
+        } else {
+            WebView webView = getBridge() != null ? getBridge().getWebView() : null;
+            if (webView != null) {
+                webView.dispatchWindowVisibilityChanged(android.view.View.GONE);
+            }
+        }
+    }
+
+    @Override
+    public void onStart() {
+        super.onStart();
+        activityStopped = false;
+        pageHandler.removeCallbacks(assertPageVisible);
+    }
+
+    @Override
+    public void onStop() {
+        super.onStop();
+        activityStopped = true;
+        // The system hides the window right around onStop; override that just after.
+        if (keepPageRunning) {
+            pageHandler.postDelayed(assertPageVisible, 500);
+        }
+    }
+
+    @Override
+    public void onDestroy() {
+        GenerationWakeLock.setListener(null);
+        pageHandler.removeCallbacks(assertPageVisible);
+        super.onDestroy();
+    }
+
+    @Override
+    public void onPause() {
+        super.onPause();
+        inForeground = false;
+        syncBackgroundService(true);
+    }
+
+    private boolean isBackgroundModeEnabled() {
+        return getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_BACKGROUND_MODE, false);
+    }
+
+    private void syncBackgroundService(boolean startIfEnabled) {
         Intent serviceIntent = new Intent(this, KeepAliveService.class);
-        if (enabled) {
+        if (isBackgroundModeEnabled()) {
+            if (!startIfEnabled) return;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 startForegroundService(serviceIntent);
             } else {
@@ -347,6 +506,38 @@ public class MainActivity extends BridgeActivity {
             }
         } else {
             stopService(serviceIntent);
+            GenerationWakeLock.releaseNow();
+        }
+    }
+
+    // Android 13+ hides the foreground-service notification (and its Stop action)
+    // unless POST_NOTIFICATIONS is granted, so ask for it when background mode is on.
+    private void requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return;
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                == PackageManager.PERMISSION_GRANTED) return;
+        // Called from the JavaScript bridge thread.
+        runOnUiThread(() -> ActivityCompat.requestPermissions(this,
+                new String[]{Manifest.permission.POST_NOTIFICATIONS},
+                NOTIFICATION_PERMISSION_REQUEST_CODE));
+    }
+
+    public class GenerationBridge {
+        Context mContext;
+
+        GenerationBridge(Context c) {
+            mContext = c;
+        }
+
+        @JavascriptInterface
+        public void setBusy(boolean busy) {
+            if (busy) {
+                if (isBackgroundModeEnabled()) {
+                    GenerationWakeLock.acquire(mContext);
+                }
+                return;
+            }
+            GenerationWakeLock.release();
         }
     }
 
@@ -360,8 +551,13 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public void setBackgroundMode(boolean enabled) {
             SharedPreferences prefs = mContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            boolean wasEnabled = prefs.getBoolean(KEY_BACKGROUND_MODE, false);
             prefs.edit().putBoolean(KEY_BACKGROUND_MODE, enabled).apply();
-            syncBackgroundService();
+            // Only prompt when the user turns the toggle on, not on every launch.
+            if (enabled && !wasEnabled) {
+                requestNotificationPermissionIfNeeded();
+            }
+            syncBackgroundService(false);
         }
 
         @JavascriptInterface
@@ -380,6 +576,97 @@ public class MainActivity extends BridgeActivity {
                 intent.setData(Uri.parse("package:" + mContext.getPackageName()));
                 mContext.startActivity(intent);
             }
+        }
+    }
+
+    public class NotificationBridge {
+        Context mContext;
+
+        NotificationBridge(Context c) {
+            mContext = c;
+        }
+
+        @JavascriptInterface
+        public void setReplyNotifications(boolean enabled) {
+            SharedPreferences prefs = mContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            boolean wasEnabled = prefs.getBoolean(KEY_REPLY_NOTIFICATIONS, false);
+            prefs.edit().putBoolean(KEY_REPLY_NOTIFICATIONS, enabled).apply();
+            if (enabled && !wasEnabled) {
+                requestNotificationPermissionIfNeeded();
+            }
+        }
+
+        @JavascriptInterface
+        public void onReplyFinished(String name, String message) {
+            String text = message.replaceAll("\\s+", " ").trim();
+            if (text.length() > 300) text = text.substring(0, 300) + "…";
+            if (postFinishedNotification(name + " replied", text, false)) {
+                lastReplyNotificationAt = SystemClock.elapsedRealtime();
+            }
+        }
+
+        // Called when a long request to one of SillyTavern's generation endpoints
+        // (chat, image, voice) has completed. Posts a generic notification unless
+        // the reply event above covers it, which arrives within a second or so.
+        @JavascriptInterface
+        public void onGenerationRequestFinished() {
+            final long finishedAt = SystemClock.elapsedRealtime();
+            fallbackHandler.postDelayed(() -> {
+                if (lastReplyNotificationAt >= finishedAt - 5000) return;
+                postFinishedNotification("SillyTavern", "Generation finished", false);
+            }, 3000);
+        }
+
+        // Posts a notification straight away, even in the foreground, so the user
+        // can check that notifications from this app are allowed and visible.
+        @JavascriptInterface
+        public void sendTestNotification() {
+            requestNotificationPermissionIfNeeded();
+            postFinishedNotification("SillyTavern", "Test notification. Reply notifications will look like this.", true);
+        }
+    }
+
+    /**
+     * Posts the "finished" notification if the setting is on and the app is in
+     * the background (or always, when forced). Returns whether it was posted.
+     */
+    private boolean postFinishedNotification(String title, String text, boolean force) {
+        if (!force) {
+            // Only useful when the user isn't already looking at the chat.
+            if (inForeground) return false;
+            SharedPreferences prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            if (!prefs.getBoolean(KEY_REPLY_NOTIFICATIONS, false)) return false;
+        }
+        NotificationManagerCompat manager = NotificationManagerCompat.from(this);
+        if (!manager.areNotificationsEnabled()) return false;
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            manager.createNotificationChannel(new NotificationChannel(
+                    REPLY_CHANNEL_ID, "Finished replies", NotificationManager.IMPORTANCE_HIGH));
+        }
+
+        Intent openIntent = new Intent(this, MainActivity.class)
+                .setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        PendingIntent contentIntent = PendingIntent.getActivity(this, 0, openIntent,
+                PendingIntent.FLAG_IMMUTABLE);
+
+        Notification notification = new NotificationCompat.Builder(this, REPLY_CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.ic_dialog_email)
+                .setContentTitle(title)
+                .setContentText(text)
+                .setStyle(new NotificationCompat.BigTextStyle().bigText(text))
+                .setContentIntent(contentIntent)
+                .setAutoCancel(true)
+                // High importance so it shows as a banner even when the phone is muted.
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .build();
+        try {
+            manager.notify(REPLY_NOTIFICATION_ID, notification);
+            return true;
+        } catch (SecurityException e) {
+            // Permission revoked between the check and the post.
+            return false;
         }
     }
 
